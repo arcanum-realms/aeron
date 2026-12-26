@@ -632,16 +632,21 @@ int aeron_data_packet_dispatcher_elicit_setup_from_source(
     struct sockaddr_storage *control_addr = destination->conductor_fields.udp_channel->is_multicast ?
         &destination->conductor_fields.udp_channel->remote_control : addr;
 
-    if (aeron_receive_channel_endpoint_send_sm(
+    const int sm_result = aeron_receive_channel_endpoint_send_sm(
         endpoint, destination, control_addr, stream_id, session_id, 0, 0, 0,
-        AERON_STATUS_MESSAGE_HEADER_SEND_SETUP_FLAG) < 0)
+        AERON_STATUS_MESSAGE_HEADER_SEND_SETUP_FLAG);
+
+    /* Registered even when the send failed: its timeout is what clears PENDING_SETUP_FRAME, so the next frame
+     * asks again.  Without it one failed send ignores the session for good. */
+    if (aeron_driver_receiver_add_pending_setup(
+        dispatcher->receiver, endpoint, destination, session_id, stream_id, NULL) < 0)
     {
+        aeron_int64_counter_map_remove(&stream_interest->state_by_session_id_map, session_id);
         AERON_APPEND_ERR("%s", "");
         return -1;
     }
 
-    if (aeron_driver_receiver_add_pending_setup(
-        dispatcher->receiver, endpoint, destination, session_id, stream_id, NULL))
+    if (sm_result < 0)
     {
         AERON_APPEND_ERR("%s", "");
         return -1;

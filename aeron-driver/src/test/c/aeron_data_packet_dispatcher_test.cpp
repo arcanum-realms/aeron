@@ -36,6 +36,13 @@ int aeron_driver_ensure_dir_is_recreated(aeron_driver_context_t *context);
 typedef std::array<std::uint8_t, CAPACITY> buffer_t;
 typedef std::array<std::uint8_t, 4 * CAPACITY> buffer_4x_t;
 
+static int64_t s_now_ns;
+
+static int64_t test_nano_clock()
+{
+    return s_now_ns;
+}
+
 void *get_on_publication_image_fptr()
 {
     return aeron_dlsym(RTLD_DEFAULT, "aeron_driver_conductor_on_create_publication_image");
@@ -193,6 +200,64 @@ TEST_F(DataPacketDispatcherTest, shouldElicitSetupMessageForSubscriptionWithoutI
         &m_receive_endpoint->conductor_fields.udp_channel->local_data));
 
     ASSERT_EQ(2, m_test_bindings_state->sm_count);
+}
+
+TEST_F(DataPacketDispatcherTest, shouldElicitSetupAgainAfterAFailedSend_Regression)
+{
+    AERON_DECL_ALIGNED(buffer_t data_buffer, 16);
+
+    int32_t session_id = 123123;
+    int32_t stream_id = 434523;
+
+    aeron_data_header_t *data_header = dataPacket(data_buffer, stream_id, session_id);
+    size_t len = sizeof(aeron_data_header_t) + 8;
+
+    // The conductor sets these two in a running driver.
+    int64_t max_cycle_ns = 0;
+    int64_t cycles_exceeded = 0;
+    m_context->receiver_duty_cycle_stall_tracker.max_cycle_time_counter = &max_cycle_ns;
+    m_context->receiver_duty_cycle_stall_tracker.cycle_time_threshold_exceeded_counter = &cycles_exceeded;
+
+    s_now_ns = aeron_nano_clock();
+    m_context->nano_clock = test_nano_clock;
+    aeron_driver_receiver_do_work(&m_receiver);
+
+    ASSERT_EQ(0, aeron_data_packet_dispatcher_add_subscription(m_dispatcher, stream_id));
+    m_test_bindings_state->fail_sends = 1;
+
+    ASSERT_EQ(-1, aeron_data_packet_dispatcher_on_data(
+        m_dispatcher,
+        m_receive_endpoint,
+        m_destination,
+        data_header,
+        data_buffer.data(),
+        len,
+        &m_receive_endpoint->conductor_fields.udp_channel->local_data));
+    ASSERT_EQ(0, m_test_bindings_state->sm_count);
+    aeron_err_clear();
+
+    ASSERT_EQ(0, aeron_data_packet_dispatcher_on_data(
+        m_dispatcher,
+        m_receive_endpoint,
+        m_destination,
+        data_header,
+        data_buffer.data(),
+        len,
+        &m_receive_endpoint->conductor_fields.udp_channel->local_data));
+    ASSERT_EQ(0, m_test_bindings_state->sm_count);
+
+    s_now_ns += AERON_DRIVER_RECEIVER_PENDING_SETUP_TIMEOUT_NS + 1;
+    aeron_driver_receiver_do_work(&m_receiver);
+
+    ASSERT_EQ(0, aeron_data_packet_dispatcher_on_data(
+        m_dispatcher,
+        m_receive_endpoint,
+        m_destination,
+        data_header,
+        data_buffer.data(),
+        len,
+        &m_receive_endpoint->conductor_fields.udp_channel->local_data));
+    ASSERT_EQ(1, m_test_bindings_state->sm_count);
 }
 
 TEST_F(DataPacketDispatcherTest, shouldRequestCreateImageUponReceivingSetupOnceForTheSameStreamSessionId)

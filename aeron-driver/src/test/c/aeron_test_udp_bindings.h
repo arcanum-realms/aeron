@@ -17,8 +17,10 @@
 #ifndef AERON_AERON_TEST_UDP_BINDINGS_H
 #define AERON_AERON_TEST_UDP_BINDINGS_H
 
+#include <errno.h>
 #include "aeronmd.h"
 #include "media/aeron_udp_channel_transport_bindings.h"
+#include "util/aeron_error.h"
 
 typedef struct aeron_test_udp_bindings_state_stct
 {
@@ -29,6 +31,7 @@ typedef struct aeron_test_udp_bindings_state_stct
     int setup_count;
     int rttm_count;
     int heartbeat_count;
+    int fail_sends;
 }
 aeron_test_udp_bindings_state_t;
 
@@ -80,6 +83,13 @@ int aeron_test_udp_channel_transport_send(
     int64_t *bytes_sent)
 {
     aeron_test_udp_bindings_state_t *state = (aeron_test_udp_bindings_state_t *)transport->bindings_clientd;
+
+    if (state->fail_sends > 0)
+    {
+        state->fail_sends--;
+        AERON_SET_ERR(EPERM, "%s", "injected");
+        return -1;
+    }
 
     for (size_t i = 0; i < iov_length; i++)
     {
