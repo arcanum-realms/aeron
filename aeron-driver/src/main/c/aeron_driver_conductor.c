@@ -1723,11 +1723,8 @@ bool aeron_send_channel_endpoint_entry_has_reached_end_of_life(
 void aeron_send_channel_endpoint_entry_delete(
     aeron_driver_conductor_t *conductor, aeron_send_channel_endpoint_entry_t *entry)
 {
-    aeron_str_to_ptr_hash_map_remove(
-        &conductor->send_channel_endpoint_by_channel_map,
-        entry->endpoint->conductor_fields.udp_channel->canonical_form,
-        entry->endpoint->conductor_fields.udp_channel->canonical_length);
-
+    // The entry in send_channel_endpoint_by_channel_map was removed in aeron_driver_conductor_on_release_resource;
+    // by now that key can belong to a new endpoint for the same channel.
     aeron_send_channel_endpoint_delete(&conductor->counters_manager, entry->endpoint);
 }
 
@@ -4431,6 +4428,14 @@ int aeron_driver_conductor_on_add_network_publication_complete(
     if (NULL == publication)
     {
         AERON_APPEND_ERR("uri=%.*s", uri_length, uri);
+
+        if (0 == endpoint->conductor_fields.refcnt)
+        {
+            // Created for this publication and held by none: remove it as if its last publication had gone.
+            AERON_DRIVER_MANAGED_RESOURCE_INCREF(&(endpoint->conductor_fields.managed_resource));
+            AERON_DRIVER_MANAGED_RESOURCE_DECREF(&(endpoint->conductor_fields.managed_resource));
+        }
+
         goto error_cleanup;
     }
 

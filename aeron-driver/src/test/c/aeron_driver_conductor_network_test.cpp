@@ -1002,3 +1002,35 @@ TEST_F(DriverConductorNetworkTest, shouldReleaseTheCongestionControlOfARefusedIm
     EXPECT_EQ(1u, aeron_driver_conductor_num_images(&m_conductor.m_conductor));
     EXPECT_EQ(1, live_congestion_control_strategies);
 }
+
+TEST_F(DriverConductorNetworkTest, shouldRemoveTheEndpointOfARefusedNetworkPublication_Regression)
+{
+    int64_t client_id = nextCorrelationId();
+    ASSERT_EQ(addIpcPublication(client_id, nextCorrelationId(), STREAM_ID_4, true), 0);   // creates the client
+    doWorkUntilDone();
+    const size_t counters = countAllocatedCounters();
+    const int64_t two_checks_ns = 2 * (int64_t)m_context.m_context->timer_interval_ns;
+
+    refuseLogBuffers(true);
+    ASSERT_EQ(addPublication(client_id, nextCorrelationId(), CHANNEL_1, STREAM_ID_1, true), 0);
+    doWorkUntilDone();
+    doWorkForNs(two_checks_ns);
+    EXPECT_EQ(0u, aeron_driver_conductor_num_send_channel_endpoints(&m_conductor.m_conductor));
+    EXPECT_EQ(counters, countAllocatedCounters());
+
+    // Refused, then accepted before the old endpoint is deleted: the deletion must not touch the new one.
+    ASSERT_EQ(addPublication(client_id, nextCorrelationId(), CHANNEL_1, STREAM_ID_1, true), 0);
+    doWorkUntilDone();
+    refuseLogBuffers(false);
+    ASSERT_EQ(addPublication(client_id, nextCorrelationId(), CHANNEL_1, STREAM_ID_1, true), 0);
+    doWorkUntilDone();
+    EXPECT_EQ(1u, aeron_driver_conductor_num_network_publications(&m_conductor.m_conductor));
+    EXPECT_EQ(2u, aeron_driver_conductor_num_send_channel_endpoints(&m_conductor.m_conductor));
+    doWorkForNs(two_checks_ns);
+    EXPECT_EQ(1u, aeron_driver_conductor_num_send_channel_endpoints(&m_conductor.m_conductor));
+
+    ASSERT_EQ(addPublication(client_id, nextCorrelationId(), CHANNEL_1, STREAM_ID_2, true), 0);
+    doWorkUntilDone();
+    EXPECT_EQ(2u, aeron_driver_conductor_num_network_publications(&m_conductor.m_conductor));
+    EXPECT_EQ(1u, aeron_driver_conductor_num_send_channel_endpoints(&m_conductor.m_conductor));
+}
