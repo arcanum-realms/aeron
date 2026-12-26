@@ -32,6 +32,8 @@ typedef struct aeron_test_udp_bindings_state_stct
     int rttm_count;
     int heartbeat_count;
     int fail_sends;
+    int reconnect_count;
+    int fail_reconnects;
 }
 aeron_test_udp_bindings_state_t;
 
@@ -127,6 +129,23 @@ int aeron_test_udp_channel_transport_send(
 }
 
 
+int aeron_test_udp_channel_transport_reconnect(
+    aeron_udp_channel_transport_t *transport, struct sockaddr_storage *connect_addr)
+{
+    aeron_test_udp_bindings_state_t *state = (aeron_test_udp_bindings_state_t *)transport->bindings_clientd;
+
+    state->reconnect_count++;
+
+    if (state->fail_reconnects > 0)
+    {
+        state->fail_reconnects--;
+        AERON_SET_ERR(EPERM, "%s", "injected");
+        return -1;
+    }
+
+    return 0;
+}
+
 int aeron_test_udp_channel_transport_get_so_rcvbuf(aeron_udp_channel_transport_t *transport, size_t *so_rcvbuf)
 {
     return 0;
@@ -193,6 +212,7 @@ void aeron_test_udp_bindings_load(aeron_udp_channel_transport_bindings_t *bindin
     bindings->init_func = aeron_test_udp_channel_transport_init;
     bindings->bind_addr_and_port_func = aeron_test_udp_channel_transport_bind_addr_and_port;
     bindings->get_so_rcvbuf_func = aeron_test_udp_channel_transport_get_so_rcvbuf;
+    bindings->reconnect_func = aeron_test_udp_channel_transport_reconnect;
 }
 
 #endif //AERON_AERON_TEST_UDP_BINDINGS_H

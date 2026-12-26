@@ -741,11 +741,14 @@ int aeron_send_channel_endpoint_resolution_change(
     }
     else
     {
+        const struct sockaddr_storage old_addr = endpoint->current_data_addr;
         memcpy(&endpoint->current_data_addr, new_addr, sizeof(endpoint->current_data_addr));
         if (context->udp_channel_transport_bindings->reconnect_func(&endpoint->transport, &endpoint->current_data_addr) < 0)
         {
+            /* Restored so that the next re-resolution sees a change and connects again. */
+            memcpy(&endpoint->current_data_addr, &old_addr, sizeof(endpoint->current_data_addr));
             char addr_str[AERON_NETUTIL_FORMATTED_MAX_LENGTH];
-            aeron_format_source_identity(addr_str, sizeof(addr_str), &endpoint->current_data_addr);
+            aeron_format_source_identity(addr_str, sizeof(addr_str), new_addr);
             AERON_APPEND_ERR("failed to reconnect transport with re-resolved address: %s", addr_str);
             return -1;
         }

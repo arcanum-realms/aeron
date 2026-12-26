@@ -593,3 +593,26 @@ TEST_F(CheckForReResolutionTest, shouldReResolveExplicitEndpointAfterTimeout)
 
     EXPECT_EQ(1, drainAndCount());
 }
+
+TEST_F(CheckForReResolutionTest, shouldReconnectAgainAfterAFailedReconnect_Regression)
+{
+    auto *endpoint = createEndpointForUri("aeron:udp?endpoint=127.0.0.1:10002");
+    ASSERT_NE(nullptr, endpoint) << aeron_errmsg();
+
+    auto *test_bindings_state =
+        static_cast<aeron_test_udp_bindings_state_t *>(endpoint->transport.bindings_clientd);
+    test_bindings_state->fail_reconnects = 1;
+
+    const struct sockaddr_storage old_addr = endpoint->current_data_addr;
+    struct sockaddr_storage new_addr = old_addr;
+    reinterpret_cast<struct sockaddr_in *>(&new_addr)->sin_port = htons(10003);
+
+    ASSERT_EQ(-1, aeron_send_channel_endpoint_resolution_change(m_context, endpoint, "endpoint", &new_addr));
+    aeron_err_clear();
+    ASSERT_EQ(1, test_bindings_state->reconnect_count);
+    ASSERT_EQ(0, memcmp(&old_addr, &endpoint->current_data_addr, sizeof(old_addr)));
+
+    ASSERT_EQ(0, aeron_send_channel_endpoint_resolution_change(m_context, endpoint, "endpoint", &new_addr));
+    ASSERT_EQ(2, test_bindings_state->reconnect_count);
+    ASSERT_EQ(0, memcmp(&new_addr, &endpoint->current_data_addr, sizeof(new_addr)));
+}
