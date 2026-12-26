@@ -2089,17 +2089,20 @@ aeron_ipc_publication_t *aeron_driver_conductor_get_or_add_ipc_publication(
                     uri_length,
                     uri,
                     is_exclusive);
-                pub_pos_position.value_addr = aeron_counters_manager_addr(
-                    &conductor->counters_manager, pub_pos_position.counter_id);
                 pub_lmt_position.counter_id = aeron_counter_publisher_limit_allocate(
                     &conductor->counters_manager, client->client_id, registration_id, session_id, stream_id, uri_length, uri);
-                pub_lmt_position.value_addr = aeron_counters_manager_addr(
-                    &conductor->counters_manager, pub_lmt_position.counter_id);
 
                 if (pub_pos_position.counter_id < 0 || pub_lmt_position.counter_id < 0)
                 {
+                    aeron_counters_manager_free(&conductor->counters_manager, pub_pos_position.counter_id);
+                    aeron_counters_manager_free(&conductor->counters_manager, pub_lmt_position.counter_id);
                     return NULL;
                 }
+
+                pub_pos_position.value_addr = aeron_counters_manager_addr(
+                    &conductor->counters_manager, pub_pos_position.counter_id);
+                pub_lmt_position.value_addr = aeron_counters_manager_addr(
+                    &conductor->counters_manager, pub_lmt_position.counter_id);
 
                 if (params->has_position)
                 {
@@ -2139,6 +2142,12 @@ aeron_ipc_publication_t *aeron_driver_conductor_get_or_add_ipc_publication(
 
                     aeron_driver_conductor_find_and_update_ipc_response_subscription(
                         conductor, publication->conductor_fields.response_correlation_id, publication->session_id);
+                }
+                else
+                {
+                    aeron_counters_manager_free(&conductor->counters_manager, pub_pos_position.counter_id);
+                    aeron_counters_manager_free(&conductor->counters_manager, pub_lmt_position.counter_id);
+                    return NULL;
                 }
             }
         }
@@ -2218,6 +2227,30 @@ static aeron_publication_image_t *aeron_driver_conductor_find_publication_image(
     }
 
     return NULL;
+}
+
+/*
+ * Releases what was acquired for a network publication that could not be created. Only for a publication that does not exist:
+ * once aeron_network_publication_create has succeeded, aeron_network_publication_close releases all of this.
+ * A negative counter id (failed allocation) is ignored by aeron_counters_manager_free.
+ */
+static void aeron_driver_conductor_release_failed_network_publication(
+    aeron_driver_conductor_t *conductor,
+    aeron_flow_control_strategy_t *flow_control_strategy,
+    int32_t pub_pos_counter_id,
+    int32_t pub_lmt_counter_id,
+    int32_t snd_pos_counter_id,
+    int32_t snd_lmt_counter_id,
+    int32_t snd_bpe_counter_id,
+    int32_t snd_naks_received_counter_id)
+{
+    flow_control_strategy->fini(flow_control_strategy);
+    aeron_counters_manager_free(&conductor->counters_manager, pub_pos_counter_id);
+    aeron_counters_manager_free(&conductor->counters_manager, pub_lmt_counter_id);
+    aeron_counters_manager_free(&conductor->counters_manager, snd_pos_counter_id);
+    aeron_counters_manager_free(&conductor->counters_manager, snd_lmt_counter_id);
+    aeron_counters_manager_free(&conductor->counters_manager, snd_bpe_counter_id);
+    aeron_counters_manager_free(&conductor->counters_manager, snd_naks_received_counter_id);
 }
 
 aeron_network_publication_t *aeron_driver_conductor_get_or_add_network_publication(
@@ -2383,6 +2416,15 @@ aeron_network_publication_t *aeron_driver_conductor_get_or_add_network_publicati
                     snd_pos_position.counter_id < 0 || snd_lmt_position.counter_id < 0 ||
                     snd_bpe_counter.counter_id < 0 || snd_naks_received_counter.counter_id < 0)
                 {
+                    aeron_driver_conductor_release_failed_network_publication(
+                        conductor,
+                        flow_control_strategy,
+                        pub_pos_position.counter_id,
+                        pub_lmt_position.counter_id,
+                        snd_pos_position.counter_id,
+                        snd_lmt_position.counter_id,
+                        snd_bpe_counter.counter_id,
+                        snd_naks_received_counter.counter_id);
                     return NULL;
                 }
 
@@ -2446,6 +2488,19 @@ aeron_network_publication_t *aeron_driver_conductor_get_or_add_network_publicati
                     publication->conductor_fields.managed_resource.time_of_last_state_change_ns =
                         aeron_clock_cached_nano_time(conductor->context->cached_clock);
                 }
+                else
+                {
+                    aeron_driver_conductor_release_failed_network_publication(
+                        conductor,
+                        flow_control_strategy,
+                        pub_pos_position.counter_id,
+                        pub_lmt_position.counter_id,
+                        snd_pos_position.counter_id,
+                        snd_lmt_position.counter_id,
+                        snd_bpe_counter.counter_id,
+                        snd_naks_received_counter.counter_id);
+                    return NULL;
+                }
             }
         }
         else
@@ -2458,7 +2513,7 @@ aeron_network_publication_t *aeron_driver_conductor_get_or_add_network_publicati
             AERON_DRIVER_MANAGED_RESOURCE_INCREF(&(publication->conductor_fields.managed_resource));
         }
 
-        if (NULL != response_publication_image)
+        if (NULL != response_publication_image && NULL != publication)
         {
             aeron_publication_image_set_response_session_id(
                 response_publication_image, (int64_t)publication->session_id);
@@ -6262,6 +6317,7 @@ void aeron_driver_conductor_on_create_publication_image(void *clientd, void *ite
         uri);
     if (rcv_hwm_position.counter_id < 0)
     {
+        congestion_control->fini(congestion_control);
         AERON_APPEND_ERR("stream_id=%d session_id=%d", command->stream_id, command->session_id);
         goto error_cleanup;
     }
@@ -6277,6 +6333,7 @@ void aeron_driver_conductor_on_create_publication_image(void *clientd, void *ite
         uri);
     if (rcv_pos_position.counter_id < 0)
     {
+        congestion_control->fini(congestion_control);
         aeron_counters_manager_free(&conductor->counters_manager, rcv_hwm_position.counter_id);
         AERON_APPEND_ERR("stream_id=%d session_id=%d", command->stream_id, command->session_id);
         goto error_cleanup;
@@ -6293,6 +6350,7 @@ void aeron_driver_conductor_on_create_publication_image(void *clientd, void *ite
         uri);
     if (rcv_naks_sent.counter_id < 0)
     {
+        congestion_control->fini(congestion_control);
         aeron_counters_manager_free(&conductor->counters_manager, rcv_hwm_position.counter_id);
         aeron_counters_manager_free(&conductor->counters_manager, rcv_pos_position.counter_id);
         AERON_APPEND_ERR("stream_id=%d session_id=%d", command->stream_id, command->session_id);
@@ -6339,6 +6397,7 @@ void aeron_driver_conductor_on_create_publication_image(void *clientd, void *ite
         treat_as_multicast,
         &conductor->system_counters) < 0)
     {
+        congestion_control->fini(congestion_control);
         aeron_counters_manager_free(&conductor->counters_manager, rcv_hwm_position.counter_id);
         aeron_counters_manager_free(&conductor->counters_manager, rcv_pos_position.counter_id);
         aeron_counters_manager_free(&conductor->counters_manager, rcv_naks_sent.counter_id);

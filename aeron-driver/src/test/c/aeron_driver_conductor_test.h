@@ -154,6 +154,13 @@ static uint64_t test_uint64_max_usable_fs_space(const char *path)
     return UINT64_MAX;
 }
 
+static int test_refused_raw_log_map(
+    aeron_mapped_raw_log_t *log, const char *path, bool use_sparse_file, uint64_t term_length, uint64_t page_size)
+{
+    AERON_SET_ERR(-AERON_ERROR_CODE_STORAGE_SPACE, "%s", "test raw log map refused");
+    return -1;
+}
+
 class DriverCallbacks
 {
 public:
@@ -376,6 +383,40 @@ public:
         aeron_counters_reader_foreach_metadata(
             reader.metadata, reader.metadata_length, callback, &m_mockCallbacks);
         return 0;
+    }
+
+    void refuseLogBuffers(bool refuse)
+    {
+        m_context.m_context->raw_log_map_func = refuse ? test_refused_raw_log_map : test_malloc_raw_log_map;
+    }
+
+    size_t countAllocatedCounters()
+    {
+        aeron_driver_context_t *ctx = m_context.m_context;
+        size_t count = 0;
+        aeron_counters_reader_foreach_metadata(
+            ctx->counters_metadata_buffer,
+            AERON_COUNTERS_METADATA_BUFFER_LENGTH(ctx->counters_values_buffer_length),
+            [](int32_t, int32_t, const uint8_t *, size_t, const uint8_t *, size_t, void *clientd)
+            {
+                (*static_cast<size_t *>(clientd))++;
+            },
+            &count);
+        return count;
+    }
+
+    // Lets the conductor allocate only `available` more counters. Returns the old limit for restoreCounterLimit.
+    int32_t limitCounters(int32_t available)
+    {
+        aeron_counters_manager_t *manager = &m_conductor.m_conductor.counters_manager;
+        const int32_t old_max_counter_id = manager->max_counter_id;
+        manager->max_counter_id = manager->id_high_water_mark + available;
+        return old_max_counter_id;
+    }
+
+    void restoreCounterLimit(int32_t max_counter_id)
+    {
+        m_conductor.m_conductor.counters_manager.max_counter_id = max_counter_id;
     }
 
     int64_t nextCorrelationId()

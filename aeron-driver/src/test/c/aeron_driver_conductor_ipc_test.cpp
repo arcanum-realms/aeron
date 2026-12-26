@@ -423,3 +423,35 @@ TEST_F(DriverConductorIpcTest, shouldNotAddIpcSubscriptionThenPublicationWithDif
         .Times(0);
     readAllBroadcastsFromConductor(mock_broadcast_handler);
 }
+
+TEST_F(DriverConductorIpcTest, shouldReleaseTheCountersOfARefusedIpcPublication_Regression)
+{
+    int64_t client_id = nextCorrelationId();
+    ASSERT_EQ(addIpcPublication(client_id, nextCorrelationId(), STREAM_ID_1, true), 0);
+    doWorkUntilDone();
+    const size_t counters = countAllocatedCounters();
+
+    refuseLogBuffers(true);
+    for (int i = 0; i < 5; i++)
+    {
+        ASSERT_EQ(addIpcPublication(client_id, nextCorrelationId(), STREAM_ID_1, true), 0);
+        doWorkUntilDone();
+        EXPECT_EQ(counters, countAllocatedCounters());
+    }
+    refuseLogBuffers(false);
+
+    for (int32_t available = 0; available < 2; available++)
+    {
+        const int32_t old_limit = limitCounters(available);
+        ASSERT_EQ(addIpcPublication(client_id, nextCorrelationId(), STREAM_ID_1, true), 0);
+        doWorkUntilDone();
+        restoreCounterLimit(old_limit);
+        EXPECT_EQ(counters, countAllocatedCounters()) << "available=" << available;
+    }
+    EXPECT_EQ(1u, aeron_driver_conductor_num_ipc_publications(&m_conductor.m_conductor));
+
+    ASSERT_EQ(addIpcPublication(client_id, nextCorrelationId(), STREAM_ID_1, true), 0);
+    doWorkUntilDone();
+    EXPECT_EQ(2u, aeron_driver_conductor_num_ipc_publications(&m_conductor.m_conductor));
+    EXPECT_EQ(counters + 2, countAllocatedCounters());
+}

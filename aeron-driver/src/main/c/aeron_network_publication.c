@@ -177,6 +177,7 @@ int aeron_network_publication_create(
     if (context->raw_log_map_func(
         &_pub->mapped_raw_log, path, params->is_sparse, params->term_length, context->file_page_size) < 0)
     {
+        aeron_retransmit_handler_close(&_pub->retransmit_handler);
         aeron_free(_pub->log_file_name);
         aeron_free(_pub);
         AERON_APPEND_ERR("error mapping network raw log: %s", path);

@@ -17,12 +17,85 @@
 #include <cinttypes>
 #include "aeron_driver_conductor_test.h"
 
+extern "C"
+{
+#include "aeron_alloc.h"
+}
+
 using testing::_;
 using testing::Eq;
 using testing::Ne;
 using testing::Args;
 using testing::Mock;
 using testing::AnyNumber;
+using testing::HasSubstr;
+
+static int live_flow_control_strategies = 0;
+static int live_congestion_control_strategies = 0;
+
+static int counting_flow_control_fini(aeron_flow_control_strategy_t *strategy)
+{
+    live_flow_control_strategies--;
+    aeron_free(strategy->state);
+    aeron_free(strategy);
+    return 0;
+}
+
+static int counting_flow_control_supplier(
+    aeron_flow_control_strategy_t **strategy,
+    aeron_driver_context_t *context,
+    aeron_counters_manager_t *counters_manager,
+    const aeron_udp_channel_t *channel,
+    int32_t stream_id,
+    int32_t session_id,
+    int64_t registration_id,
+    int32_t initial_term_id,
+    size_t term_length)
+{
+    if (aeron_unicast_flow_control_strategy_supplier(
+        strategy, context, counters_manager, channel, stream_id, session_id,
+        registration_id, initial_term_id, term_length) < 0)
+    {
+        return -1;
+    }
+
+    (*strategy)->fini = counting_flow_control_fini;
+    live_flow_control_strategies++;
+    return 0;
+}
+
+static int counting_congestion_control_fini(aeron_congestion_control_strategy_t *strategy)
+{
+    live_congestion_control_strategies--;
+    aeron_free(strategy->state);
+    aeron_free(strategy);
+    return 0;
+}
+
+static int counting_congestion_control_supplier(
+    aeron_congestion_control_strategy_t **strategy,
+    aeron_udp_channel_t *channel,
+    int32_t stream_id,
+    int32_t session_id,
+    int64_t registration_id,
+    int32_t term_length,
+    int32_t sender_mtu_length,
+    struct sockaddr_storage *control_address,
+    struct sockaddr_storage *src_address,
+    aeron_driver_context_t *context,
+    aeron_counters_manager_t *counters_manager)
+{
+    if (aeron_static_window_congestion_control_strategy_supplier(
+        strategy, channel, stream_id, session_id, registration_id, term_length, sender_mtu_length,
+        control_address, src_address, context, counters_manager) < 0)
+    {
+        return -1;
+    }
+
+    (*strategy)->fini = counting_congestion_control_fini;
+    live_congestion_control_strategies++;
+    return 0;
+}
 
 class DriverConductorNetworkTest : public DriverConductorTest, public testing::Test
 {
@@ -780,4 +853,152 @@ TEST_F(DriverConductorNetworkTest, shouldFailToAddSubscriptionWithAtsEnabled)
     doWorkUntilDone();
     EXPECT_CALL(m_mockCallbacks, broadcastToClient(AERON_RESPONSE_ON_ERROR, _, _));
     EXPECT_EQ(1, readAllBroadcastsFromConductor(mock_broadcast_handler));
+}
+
+// The first publication holds the endpoint, so only what belongs to the refused publications can change the counts.
+TEST_F(DriverConductorNetworkTest, shouldReleaseEverythingOfARefusedNetworkPublication_Regression)
+{
+    live_flow_control_strategies = 0;
+    m_context.m_context->unicast_flow_control_supplier_func = counting_flow_control_supplier;
+
+    int64_t client_id = nextCorrelationId();
+    ASSERT_EQ(addPublication(client_id, nextCorrelationId(), CHANNEL_1, STREAM_ID_1, true), 0);
+    doWorkUntilDone();
+    readAllBroadcastsFromConductor(null_broadcast_handler);
+    ASSERT_EQ(1u, aeron_driver_conductor_num_network_publications(&m_conductor.m_conductor));
+    ASSERT_EQ(1, live_flow_control_strategies);
+    const size_t counters = countAllocatedCounters();
+
+    refuseLogBuffers(true);
+    for (int i = 0; i < 5; i++)
+    {
+        int64_t pub_id = nextCorrelationId();
+        ASSERT_EQ(addPublication(client_id, pub_id, CHANNEL_1, STREAM_ID_1, true), 0);
+        doWorkUntilDone();
+
+        EXPECT_CALL(m_mockCallbacks, broadcastToClient(AERON_RESPONSE_ON_ERROR, _, _))
+            .With(IsError(pub_id))
+            .WillOnce(
+                [&](std::int32_t msgTypeId, uint8_t *buffer, size_t length)
+                {
+                    const auto *msg = reinterpret_cast<aeron_error_response_t *>(buffer);
+                    const std::string text(
+                        reinterpret_cast<char *>(buffer) + sizeof(aeron_error_response_t),
+                        (size_t)msg->error_message_length);
+                    EXPECT_EQ(AERON_ERROR_CODE_STORAGE_SPACE, msg->error_code);
+                    EXPECT_THAT(text, HasSubstr("test raw log map refused"));
+                    EXPECT_THAT(text, HasSubstr("error mapping network raw log"));
+                });
+        readAllBroadcastsFromConductor(mock_broadcast_handler);
+        Mock::VerifyAndClear(&m_mockCallbacks);
+
+        EXPECT_EQ(counters, countAllocatedCounters());
+        EXPECT_EQ(1, live_flow_control_strategies);
+    }
+    EXPECT_EQ(1u, aeron_driver_conductor_num_send_channel_endpoints(&m_conductor.m_conductor));
+
+    refuseLogBuffers(false);
+    ASSERT_EQ(addPublication(client_id, nextCorrelationId(), CHANNEL_1, STREAM_ID_1, true), 0);
+    doWorkUntilDone();
+    EXPECT_EQ(2u, aeron_driver_conductor_num_network_publications(&m_conductor.m_conductor));
+    EXPECT_EQ(counters + 6, countAllocatedCounters());
+    EXPECT_EQ(2, live_flow_control_strategies);
+}
+
+TEST_F(DriverConductorNetworkTest, shouldReleaseTheCountersOfAPartlyAllocatedNetworkPublication_Regression)
+{
+    live_flow_control_strategies = 0;
+    m_context.m_context->unicast_flow_control_supplier_func = counting_flow_control_supplier;
+
+    int64_t client_id = nextCorrelationId();
+    ASSERT_EQ(addPublication(client_id, nextCorrelationId(), CHANNEL_1, STREAM_ID_1, true), 0);
+    doWorkUntilDone();
+    const size_t counters = countAllocatedCounters();
+
+    for (int32_t available = 0; available < 6; available++)
+    {
+        const int32_t old_limit = limitCounters(available);
+        ASSERT_EQ(addPublication(client_id, nextCorrelationId(), CHANNEL_1, STREAM_ID_1, true), 0);
+        doWorkUntilDone();
+        restoreCounterLimit(old_limit);
+
+        EXPECT_EQ(counters, countAllocatedCounters()) << "available=" << available;
+        EXPECT_EQ(1, live_flow_control_strategies) << "available=" << available;
+        EXPECT_EQ(1u, aeron_driver_conductor_num_network_publications(&m_conductor.m_conductor));
+    }
+
+    ASSERT_EQ(addPublication(client_id, nextCorrelationId(), CHANNEL_1, STREAM_ID_1, true), 0);
+    doWorkUntilDone();
+    EXPECT_EQ(2u, aeron_driver_conductor_num_network_publications(&m_conductor.m_conductor));
+}
+
+TEST_F(DriverConductorNetworkTest, shouldNotCrashWhenAResponsePublicationIsRefused_Regression)
+{
+    int64_t client_id = nextCorrelationId();
+    ASSERT_EQ(addNetworkSubscription(client_id, nextCorrelationId(), CHANNEL_1, STREAM_ID_1), 0);
+    doWorkUntilDone();
+    aeron_receive_channel_endpoint_t *endpoint = aeron_driver_conductor_find_receive_channel_endpoint(
+        &m_conductor.m_conductor, CHANNEL_1);
+    createPublicationImage(endpoint, STREAM_ID_1, 1000);
+    aeron_publication_image_t *image = aeron_driver_conductor_find_publication_image(
+        &m_conductor.m_conductor, endpoint, STREAM_ID_1);
+    ASSERT_NE(image, (aeron_publication_image_t *)nullptr);
+    image->conductor_fields.flags |= AERON_SETUP_HEADER_SEND_RESPONSE_FLAG;
+    readAllBroadcastsFromConductor(null_broadcast_handler);
+
+    const std::string channel = "aeron:udp?control-mode=response|control=localhost:10002|response-correlation-id=" +
+        std::to_string(aeron_publication_image_registration_id(image));
+    int64_t pub_id = nextCorrelationId();
+    refuseLogBuffers(true);
+    ASSERT_EQ(addPublication(client_id, pub_id, channel.c_str(), STREAM_ID_2, true), 0);
+    doWorkUntilDone();
+    refuseLogBuffers(false);
+
+    EXPECT_CALL(m_mockCallbacks, broadcastToClient(AERON_RESPONSE_ON_ERROR, _, _))
+        .With(IsError(pub_id))
+        .WillOnce(
+            [&](std::int32_t msgTypeId, uint8_t *buffer, size_t length)
+            {
+                const auto *msg = reinterpret_cast<aeron_error_response_t *>(buffer);
+                const std::string text(
+                    reinterpret_cast<char *>(buffer) + sizeof(aeron_error_response_t),
+                    (size_t)msg->error_message_length);
+                EXPECT_THAT(text, HasSubstr("test raw log map refused"));   // the add did reach the log buffer
+            });
+    readAllBroadcastsFromConductor(mock_broadcast_handler);
+    EXPECT_EQ(0u, aeron_driver_conductor_num_network_publications(&m_conductor.m_conductor));
+}
+
+TEST_F(DriverConductorNetworkTest, shouldReleaseTheCongestionControlOfARefusedImage_Regression)
+{
+    live_congestion_control_strategies = 0;
+    m_context.m_context->congestion_control_supplier_func = counting_congestion_control_supplier;
+
+    int64_t client_id = nextCorrelationId();
+    ASSERT_EQ(addNetworkSubscription(client_id, nextCorrelationId(), CHANNEL_1, STREAM_ID_1), 0);
+    doWorkUntilDone();
+    aeron_receive_channel_endpoint_t *endpoint = aeron_driver_conductor_find_receive_channel_endpoint(
+        &m_conductor.m_conductor, CHANNEL_1);
+    ASSERT_NE(endpoint, (aeron_receive_channel_endpoint_t *)nullptr);
+    const size_t counters = countAllocatedCounters();
+
+    refuseLogBuffers(true);
+    createPublicationImage(endpoint, STREAM_ID_1, 1000);
+    refuseLogBuffers(false);
+    EXPECT_EQ(0, live_congestion_control_strategies);
+    EXPECT_EQ(counters, countAllocatedCounters());
+
+    for (int32_t available = 0; available < 3; available++)
+    {
+        const int32_t old_limit = limitCounters(available);
+        createPublicationImage(endpoint, STREAM_ID_1, 1000);
+        restoreCounterLimit(old_limit);
+        EXPECT_EQ(0, live_congestion_control_strategies) << "available=" << available;
+        EXPECT_EQ(counters, countAllocatedCounters()) << "available=" << available;
+    }
+    EXPECT_EQ(0u, aeron_driver_conductor_num_images(&m_conductor.m_conductor));
+
+    createPublicationImage(endpoint, STREAM_ID_1, 1000);
+    EXPECT_EQ(1u, aeron_driver_conductor_num_images(&m_conductor.m_conductor));
+    EXPECT_EQ(1, live_congestion_control_strategies);
 }
