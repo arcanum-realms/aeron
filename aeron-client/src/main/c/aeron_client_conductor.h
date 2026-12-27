@@ -137,10 +137,10 @@ typedef struct aeron_client_managed_resource_stct
 }
 aeron_client_managed_resource_t;
 
-/* The caller owns a queued handler command until its CAS to CLIENT_TIMEOUT hands it to the conductor, which then frees it.
- * Publishing SUCCESS, ERROR or CLOSED is the conductor's last access to a command the caller still owns.
- * While the status is CLIENT_CHECKING the caller reads the conductor: the conductor waits, so the close drain cannot end
- * and the client cannot be freed under that read. */
+/* The caller owns a queued handler command until its CAS to CLIENT_TIMEOUT hands it to the conductor, which then frees
+ * it. Publishing SUCCESS, ERROR or CLOSED is the conductor's last access to a command the caller still owns.
+ * While the status is CLIENT_CHECKING the caller reads the conductor: the conductor waits, so the close drain cannot
+ * end and the client cannot be freed under that read. */
 #define AERON_CLIENT_HANDLER_STATUS_AWAITING (0)
 #define AERON_CLIENT_HANDLER_STATUS_CLIENT_TIMEOUT (1)
 #define AERON_CLIENT_HANDLER_STATUS_CONDUCTOR_PROCESSING (2)

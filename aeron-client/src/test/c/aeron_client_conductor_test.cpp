@@ -2526,7 +2526,7 @@ TEST_F(ClientConductorTest, shouldNotLeaveQueuedHandlerCommandBehindWhenDriverDi
     ASSERT_TRUE(aeron_client_conductor_is_closed(&m_conductor));
     ASSERT_EQ(AERON_CLIENT_ERROR_DRIVER_TIMEOUT, errorcode);
 
-    // EPERM, not ETIMEDOUT: the caller does not wait out the driver timeout for a conductor that reads no more commands.
+    // EPERM, not ETIMEDOUT: the caller does not wait out the driver timeout for a conductor that reads no more.
     EXPECT_EQ(std::make_pair(-1, EPERM), registration.get());
 
     aeron_client_conductor_on_close(&m_conductor);   // drains the queue: the command must still be valid memory

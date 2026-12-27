@@ -3654,7 +3654,7 @@ int aeron_client_conductor_async_handler(aeron_client_conductor_t *conductor, ae
             if (aeron_cas_int32(
                 &queued->status, AERON_CLIENT_HANDLER_STATUS_AWAITING, AERON_CLIENT_HANDLER_STATUS_CLIENT_CHECKING))
             {
-                /* A conductor that closed itself (driver or service timeout) reads no more commands: do not wait for it. */
+                /* A conductor closed by a driver or service timeout reads no more commands: do not wait for it. */
                 const bool is_closed = aeron_client_conductor_is_closed(conductor);
                 if (is_closed || aeron_nano_clock() >= deadline_ns)
                 {
@@ -3666,7 +3666,8 @@ int aeron_client_conductor_async_handler(aeron_client_conductor_t *conductor, ae
                     }
                     else
                     {
-                        AERON_SET_ERR(ETIMEDOUT, "%s", "time out waiting for client conductor thread to process message");
+                        AERON_SET_ERR(
+                            ETIMEDOUT, "%s", "time out waiting for client conductor thread to process message");
                     }
                     return -1;
                 }
