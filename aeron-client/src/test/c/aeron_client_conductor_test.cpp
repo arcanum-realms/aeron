@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <thread>
 #include <functional>
+#include <future>
 
 #include <gtest/gtest.h>
 
@@ -2488,4 +2489,91 @@ TEST_F(ClientConductorTest, shouldDrainQueuedRemoveCmdsFromProducerThreadOnClose
     EXPECT_EQ(offers_succeeded.load(), callbacks_fired.load())
         << "Every successfully-offered cmd must have had its on_complete fired "
            "(either by doWork during the burst or by the close-time drain).";
+}
+
+TEST_F(ClientConductorTest, shouldNotLeaveQueuedHandlerCommandBehindWhenDriverDiesBeforeItIsReadRegression)
+{
+    int errorcode = 0;
+    int called = 0;
+    m_conductor.error_handler_clientd = &errorcode;
+    m_conductor.error_handler = save_last_errorcode;
+    m_conductor.invoker_mode = false;
+
+    // do_work reads one command per call: this one is read in the pass which finds the driver dead, the handler is not.
+    aeron_async_add_publication_t *async = nullptr;
+    ASSERT_EQ(0, aeron_client_conductor_async_add_publication(&async, &m_conductor, URI_RESERVED, STREAM_ID));
+    const int64_t queued = aeron_mpsc_rb_producer_position(m_conductor.command_rb);
+
+    auto registration = std::async(std::launch::async, [&]()
+    {
+        aeron_client_handler_cmd_t cmd = {};
+        cmd.type = AERON_CLIENT_HANDLER_ADD_CLOSE_HANDLER;
+        cmd.handler.on_close_handler = [](void *clientd) { ++*static_cast<int *>(clientd); };
+        cmd.clientd = &called;
+        const int result = aeron_client_conductor_async_handler(&m_conductor, &cmd);
+        return std::make_pair(result, aeron_errcode());
+    });
+    while (queued == aeron_mpsc_rb_producer_position(m_conductor.command_rb))
+    {
+        std::this_thread::yield();
+    }
+
+    now_ns += 2 * DRIVER_TIMEOUT_INTERVAL_NS;
+    now_ms = now_ns / 1000000LL;
+    aeron_mpsc_rb_consumer_heartbeat_time(&m_to_driver, AERON_NULL_VALUE);
+    aeron_client_conductor_do_work(&m_conductor);
+    ASSERT_TRUE(aeron_client_conductor_is_closed(&m_conductor));
+    ASSERT_EQ(AERON_CLIENT_ERROR_DRIVER_TIMEOUT, errorcode);
+
+    // EPERM, not ETIMEDOUT: the caller does not wait out the driver timeout for a conductor that reads no more commands.
+    EXPECT_EQ(std::make_pair(-1, EPERM), registration.get());
+
+    aeron_client_conductor_on_close(&m_conductor);   // drains the queue: the command must still be valid memory
+    m_conductor_isClosed = true;
+    EXPECT_EQ(0, called);
+}
+
+TEST_F(ClientConductorTest, shouldDiscardTimedOutHandlerCommandRegression)
+{
+    int called = 0;
+    m_conductor.invoker_mode = false;
+    m_conductor.driver_timeout_ns = 0;
+    [&]()
+    {
+        aeron_client_handler_cmd_t cmd = {};
+        cmd.type = AERON_CLIENT_HANDLER_ADD_CLOSE_HANDLER;
+        cmd.handler.on_close_handler = [](void *clientd) { ++*static_cast<int *>(clientd); };
+        cmd.clientd = &called;
+        EXPECT_EQ(-1, aeron_client_conductor_async_handler(&m_conductor, &cmd));
+        EXPECT_EQ(ETIMEDOUT, aeron_errcode());
+    }();
+
+    doWork();   // reads the abandoned command
+    aeron_client_conductor_on_close(&m_conductor);
+    m_conductor_isClosed = true;
+    EXPECT_EQ(0, called);
+}
+
+TEST_F(ClientConductorTest, shouldFailQueuedHandlerCommandOnCloseRegression)
+{
+    int called = 0;
+    m_conductor.invoker_mode = false;
+    auto registration = std::async(std::launch::async, [&]()
+    {
+        aeron_client_handler_cmd_t cmd = {};
+        cmd.type = AERON_CLIENT_HANDLER_ADD_CLOSE_HANDLER;
+        cmd.handler.on_close_handler = [](void *clientd) { ++*static_cast<int *>(clientd); };
+        cmd.clientd = &called;
+        const int result = aeron_client_conductor_async_handler(&m_conductor, &cmd);
+        return std::make_pair(result, aeron_errcode());
+    });
+    while (0 == aeron_mpsc_rb_size(m_conductor.command_rb))
+    {
+        std::this_thread::yield();
+    }
+
+    aeron_client_conductor_on_close(&m_conductor);
+    m_conductor_isClosed = true;
+    EXPECT_EQ(std::make_pair(-1, EPERM), registration.get());
+    EXPECT_EQ(0, called);
 }

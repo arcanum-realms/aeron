@@ -298,6 +298,8 @@ static void aeron_client_conductor_async_resource_free(aeron_client_registering_
     }
 }
 
+static int aeron_client_conductor_on_queued_cmd_handler(void *clientd, void *item);
+
 static void aeron_client_conductor_drain_pending_cmd_on_close(
     int32_t type, const void *ptr, size_t length, void *clientd)
 {
@@ -317,6 +319,15 @@ static void aeron_client_conductor_drain_pending_cmd_on_close(
         if (conductor == cmd->item) // async `add` commands
         {
             aeron_client_conductor_async_resource_free((aeron_client_registering_resource_t *)cmd);
+        }
+        else if (aeron_client_conductor_on_queued_cmd_handler == cmd->func)
+        {
+            aeron_client_handler_cmd_t *handler = (aeron_client_handler_cmd_t *)cmd;
+            if (!aeron_cas_int32(
+                &handler->status, AERON_CLIENT_HANDLER_STATUS_AWAITING, AERON_CLIENT_HANDLER_STATUS_CONDUCTOR_CLOSED))
+            {
+                aeron_free(handler); // the caller gave up on it
+            }
         }
     }
 }
@@ -2512,7 +2523,25 @@ static int aeron_client_conductor_on_cmd_handler(void *clientd, void *item)
         }
     }
 
-    AERON_SET_RELEASE(cmd->processed, true);
+    return result;
+}
+
+static int aeron_client_conductor_on_queued_cmd_handler(void *clientd, void *item)
+{
+    aeron_client_handler_cmd_t *cmd = (aeron_client_handler_cmd_t *)item;
+
+    if (!aeron_cas_int32(
+        &cmd->status, AERON_CLIENT_HANDLER_STATUS_AWAITING, AERON_CLIENT_HANDLER_STATUS_CONDUCTOR_PROCESSING))
+    {
+        aeron_free(cmd); // the caller gave up on it
+        return 0;
+    }
+
+    const int result = aeron_client_conductor_on_cmd_handler(clientd, cmd);
+    const int32_t status = result < 0 ?
+        AERON_CLIENT_HANDLER_STATUS_CONDUCTOR_ERROR : AERON_CLIENT_HANDLER_STATUS_CONDUCTOR_SUCCESS;
+    AERON_SET_RELEASE(cmd->status, status);
+
     return result;
 }
 
@@ -3533,20 +3562,30 @@ error:
 
 int aeron_client_conductor_async_handler(aeron_client_conductor_t *conductor, aeron_client_handler_cmd_t *cmd)
 {
-    cmd->command_base.func = aeron_client_conductor_on_cmd_handler;
-    cmd->command_base.item = NULL;
-    cmd->processed = false;
-
     if (conductor->invoker_mode)
     {
         return aeron_client_conductor_on_cmd_handler(conductor, cmd);
     }
 
-    int64_t deadline_ns = (int64_t)(aeron_nano_clock() + conductor->driver_timeout_ns);
-    while (aeron_client_conductor_command_rb_offer(conductor->command_rb, cmd) < 0)
+    /* The queue holds a pointer that can outlive this call, so it never points into the caller's stack frame. */
+    aeron_client_handler_cmd_t *queued = NULL;
+    if (aeron_alloc((void **)&queued, sizeof(aeron_client_handler_cmd_t)) < 0)
+    {
+        AERON_APPEND_ERR("%s", "Unable to allocate handler command");
+        return -1;
+    }
+
+    *queued = *cmd;
+    queued->command_base.func = aeron_client_conductor_on_queued_cmd_handler;
+    queued->command_base.item = NULL;
+    queued->status = AERON_CLIENT_HANDLER_STATUS_AWAITING;
+
+    const int64_t deadline_ns = (int64_t)(aeron_nano_clock() + conductor->driver_timeout_ns);
+    while (aeron_client_conductor_command_rb_offer(conductor->command_rb, queued) < 0)
     {
         if (aeron_nano_clock() >= deadline_ns)
         {
+            aeron_free(queued);
             AERON_SET_ERR(ETIMEDOUT, "%s", "time out waiting for client conductor thread to process message");
             return -1;
         }
@@ -3554,18 +3593,44 @@ int aeron_client_conductor_async_handler(aeron_client_conductor_t *conductor, ae
         sched_yield();
     }
 
-    bool processed;
-    AERON_GET_ACQUIRE(processed, cmd->processed);
-    while (!processed)
+    int32_t status;
+    AERON_GET_ACQUIRE(status, queued->status);
+    while (AERON_CLIENT_HANDLER_STATUS_AWAITING == status || AERON_CLIENT_HANDLER_STATUS_CONDUCTOR_PROCESSING == status)
     {
-        if (aeron_nano_clock() >= deadline_ns)
+        if (AERON_CLIENT_HANDLER_STATUS_AWAITING == status)
         {
-            AERON_SET_ERR(ETIMEDOUT, "%s", "time out waiting for client conductor thread to process message");
-            return -1;
+            /* A conductor that closed itself (driver or service timeout) reads no more commands: do not wait for it. */
+            const bool is_closed = aeron_client_conductor_is_closed(conductor);
+            if ((is_closed || aeron_nano_clock() >= deadline_ns) && aeron_cas_int32(
+                &queued->status, AERON_CLIENT_HANDLER_STATUS_AWAITING, AERON_CLIENT_HANDLER_STATUS_CLIENT_TIMEOUT))
+            {
+                /* The conductor frees the command: when it reads it, or when it drains the queue on close. */
+                if (is_closed)
+                {
+                    AERON_SET_ERR(EPERM, "%s", "client conductor is closed");
+                }
+                else
+                {
+                    AERON_SET_ERR(ETIMEDOUT, "%s", "time out waiting for client conductor thread to process message");
+                }
+                return -1;
+            }
         }
 
         sched_yield();
-        AERON_GET_ACQUIRE(processed, cmd->processed);
+        AERON_GET_ACQUIRE(status, queued->status);
+    }
+
+    aeron_free(queued);
+
+    if (AERON_CLIENT_HANDLER_STATUS_CONDUCTOR_SUCCESS != status)
+    {
+        AERON_SET_ERR(
+            AERON_CLIENT_HANDLER_STATUS_CONDUCTOR_CLOSED == status ? EPERM : ENOMEM,
+            "%s",
+            AERON_CLIENT_HANDLER_STATUS_CONDUCTOR_CLOSED == status ?
+                "client conductor is closed" : "could not add client handler");
+        return -1;
     }
 
     return 0;

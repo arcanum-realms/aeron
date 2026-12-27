@@ -137,6 +137,15 @@ typedef struct aeron_client_managed_resource_stct
 }
 aeron_client_managed_resource_t;
 
+/* The caller owns a queued handler command until its CAS to CLIENT_TIMEOUT hands it to the conductor, which then frees it.
+ * Publishing PROCESSED, ERROR or CLOSED is the conductor's last access to a command the caller still owns. */
+#define AERON_CLIENT_HANDLER_STATUS_AWAITING (0)
+#define AERON_CLIENT_HANDLER_STATUS_CLIENT_TIMEOUT (1)
+#define AERON_CLIENT_HANDLER_STATUS_CONDUCTOR_PROCESSING (2)
+#define AERON_CLIENT_HANDLER_STATUS_CONDUCTOR_SUCCESS (3)
+#define AERON_CLIENT_HANDLER_STATUS_CONDUCTOR_ERROR (4)
+#define AERON_CLIENT_HANDLER_STATUS_CONDUCTOR_CLOSED (5)
+
 typedef enum aeron_client_handler_cmd_type_en
 {
     AERON_CLIENT_HANDLER_ADD_AVAILABLE_COUNTER,
@@ -160,7 +169,7 @@ typedef struct aeron_client_handler_cmd_stct
     handler;
     void *clientd;
     aeron_client_handler_cmd_type_t type;
-    volatile bool processed;
+    volatile int32_t status;
 }
 aeron_client_handler_cmd_t;
 
