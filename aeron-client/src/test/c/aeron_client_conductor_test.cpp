@@ -2639,3 +2639,35 @@ TEST_F(ClientConductorTest, shouldDrainCommandsBehindAPaddingRecordOnCloseRegres
     m_conductor_isClosed = true;
     EXPECT_EQ(before + 3, completed);
 }
+
+TEST_F(ClientConductorTest, shouldKeepHandlersWhenGrowingTheirArrayFailsRegression)
+{
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    GTEST_SKIP() << "the sanitizer allocator aborts on an impossible size";
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    GTEST_SKIP() << "the sanitizer allocator aborts on an impossible size";
+#endif
+#endif
+    int errorcode = 0;
+    int called = 0;
+    m_conductor.error_handler_clientd = &errorcode;
+    m_conductor.error_handler = save_last_errorcode;
+    aeron_client_handler_cmd_t cmd = {};
+    cmd.type = AERON_CLIENT_HANDLER_ADD_CLOSE_HANDLER;
+    cmd.handler.on_close_handler = [](void *clientd) { ++*static_cast<int *>(clientd); };
+    cmd.clientd = &called;
+    ASSERT_EQ(0, aeron_client_conductor_async_handler(&m_conductor, &cmd));
+    const auto *array = m_conductor.close_handlers.array;
+    const size_t capacity = m_conductor.close_handlers.capacity;
+
+    m_conductor.close_handlers.length = m_conductor.close_handlers.capacity = SIZE_MAX / 64; // the next grow fails
+    EXPECT_EQ(-1, aeron_client_conductor_async_handler(&m_conductor, &cmd));
+    m_conductor.close_handlers.length = nullptr == m_conductor.close_handlers.array ? 0 : 1;
+    m_conductor.close_handlers.capacity = capacity;
+    EXPECT_EQ(array, m_conductor.close_handlers.array);
+
+    aeron_client_conductor_on_close(&m_conductor);
+    m_conductor_isClosed = true;
+    EXPECT_EQ(1, called);
+}

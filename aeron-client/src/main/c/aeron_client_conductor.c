@@ -38,12 +38,40 @@ static void aeron_client_conductor_handle_system_error(aeron_client_conductor_t 
     aeron_err_clear();
 }
 
+/* Unlike AERON_ARRAY_ENSURE_CAPACITY, a failed grow keeps the array: its length stays in use. */
+static int aeron_client_conductor_ensure_handler_capacity(
+    void **array, size_t *capacity, size_t length, size_t element_size)
+{
+    if (length < *capacity)
+    {
+        return 0;
+    }
+
+    const size_t new_capacity = 0 == *capacity ? 2 : (*capacity + (*capacity / 2));
+    void *new_array = NULL;
+    if (aeron_alloc(&new_array, new_capacity * element_size) < 0)
+    {
+        AERON_APPEND_ERR("could not ensure capacity of: %" PRIu64, (uint64_t)(new_capacity * element_size));
+        return -1;
+    }
+
+    if (NULL != *array)
+    {
+        memcpy(new_array, *array, *capacity * element_size);
+        aeron_free(*array);
+    }
+
+    *array = new_array;
+    *capacity = new_capacity;
+
+    return 0;
+}
+
 #define AERON_ON_HANDLER_ADD(p, c, m, t)                            \
 do                                                                  \
 {                                                                   \
-    int ensure_capacity_result = 0;                                 \
-    AERON_ARRAY_ENSURE_CAPACITY(ensure_capacity_result, (c)->m, t); \
-    if (ensure_capacity_result < 0)                                 \
+    if (aeron_client_conductor_ensure_handler_capacity(             \
+        (void **)&(c)->m.array, &(c)->m.capacity, (c)->m.length, sizeof(t)) < 0) \
     {                                                               \
         (p) = NULL;                                                 \
         AERON_APPEND_ERR("%s", "");                                 \
