@@ -300,6 +300,24 @@ static void aeron_client_conductor_async_resource_free(aeron_client_registering_
 
 static int aeron_client_conductor_on_queued_cmd_handler(void *clientd, void *item);
 
+/* False: the caller gave up and the conductor must free the command. */
+static bool aeron_client_conductor_take_handler_cmd(aeron_client_handler_cmd_t *cmd, int32_t next_status)
+{
+    while (!aeron_cas_int32(&cmd->status, AERON_CLIENT_HANDLER_STATUS_AWAITING, next_status))
+    {
+        int32_t status;
+        AERON_GET_ACQUIRE(status, cmd->status);
+        if (AERON_CLIENT_HANDLER_STATUS_CLIENT_TIMEOUT == status)
+        {
+            return false;
+        }
+
+        sched_yield(); /* CLIENT_CHECKING */
+    }
+
+    return true;
+}
+
 static void aeron_client_conductor_drain_pending_cmd_on_close(
     int32_t type, const void *ptr, size_t length, void *clientd)
 {
@@ -323,8 +341,7 @@ static void aeron_client_conductor_drain_pending_cmd_on_close(
         else if (aeron_client_conductor_on_queued_cmd_handler == cmd->func)
         {
             aeron_client_handler_cmd_t *handler = (aeron_client_handler_cmd_t *)cmd;
-            if (!aeron_cas_int32(
-                &handler->status, AERON_CLIENT_HANDLER_STATUS_AWAITING, AERON_CLIENT_HANDLER_STATUS_CONDUCTOR_CLOSED))
+            if (!aeron_client_conductor_take_handler_cmd(handler, AERON_CLIENT_HANDLER_STATUS_CONDUCTOR_CLOSED))
             {
                 aeron_free(handler); // the caller gave up on it
             }
@@ -2530,8 +2547,7 @@ static int aeron_client_conductor_on_queued_cmd_handler(void *clientd, void *ite
 {
     aeron_client_handler_cmd_t *cmd = (aeron_client_handler_cmd_t *)item;
 
-    if (!aeron_cas_int32(
-        &cmd->status, AERON_CLIENT_HANDLER_STATUS_AWAITING, AERON_CLIENT_HANDLER_STATUS_CONDUCTOR_PROCESSING))
+    if (!aeron_client_conductor_take_handler_cmd(cmd, AERON_CLIENT_HANDLER_STATUS_CONDUCTOR_PROCESSING))
     {
         aeron_free(cmd); // the caller gave up on it
         return 0;
@@ -3583,6 +3599,14 @@ int aeron_client_conductor_async_handler(aeron_client_conductor_t *conductor, ae
     const int64_t deadline_ns = (int64_t)(aeron_nano_clock() + conductor->driver_timeout_ns);
     while (aeron_client_conductor_command_rb_offer(conductor->command_rb, queued) < 0)
     {
+        /* A conductor that closed itself does not empty a full queue. */
+        if (aeron_client_conductor_is_closed(conductor))
+        {
+            aeron_free(queued);
+            AERON_SET_ERR(EPERM, "%s", "client conductor is closed");
+            return -1;
+        }
+
         if (aeron_nano_clock() >= deadline_ns)
         {
             aeron_free(queued);
@@ -3594,31 +3618,40 @@ int aeron_client_conductor_async_handler(aeron_client_conductor_t *conductor, ae
     }
 
     int32_t status;
-    AERON_GET_ACQUIRE(status, queued->status);
-    while (AERON_CLIENT_HANDLER_STATUS_AWAITING == status || AERON_CLIENT_HANDLER_STATUS_CONDUCTOR_PROCESSING == status)
+    while (true)
     {
+        AERON_GET_ACQUIRE(status, queued->status);
         if (AERON_CLIENT_HANDLER_STATUS_AWAITING == status)
         {
-            /* A conductor that closed itself (driver or service timeout) reads no more commands: do not wait for it. */
-            const bool is_closed = aeron_client_conductor_is_closed(conductor);
-            if ((is_closed || aeron_nano_clock() >= deadline_ns) && aeron_cas_int32(
-                &queued->status, AERON_CLIENT_HANDLER_STATUS_AWAITING, AERON_CLIENT_HANDLER_STATUS_CLIENT_TIMEOUT))
+            if (aeron_cas_int32(
+                &queued->status, AERON_CLIENT_HANDLER_STATUS_AWAITING, AERON_CLIENT_HANDLER_STATUS_CLIENT_CHECKING))
             {
-                /* The conductor frees the command: when it reads it, or when it drains the queue on close. */
-                if (is_closed)
+                /* A conductor that closed itself (driver or service timeout) reads no more commands: do not wait for it. */
+                const bool is_closed = aeron_client_conductor_is_closed(conductor);
+                if (is_closed || aeron_nano_clock() >= deadline_ns)
                 {
-                    AERON_SET_ERR(EPERM, "%s", "client conductor is closed");
+                    /* The conductor frees the command: when it reads it, or when it drains the queue on close. */
+                    AERON_SET_RELEASE(queued->status, AERON_CLIENT_HANDLER_STATUS_CLIENT_TIMEOUT);
+                    if (is_closed)
+                    {
+                        AERON_SET_ERR(EPERM, "%s", "client conductor is closed");
+                    }
+                    else
+                    {
+                        AERON_SET_ERR(ETIMEDOUT, "%s", "time out waiting for client conductor thread to process message");
+                    }
+                    return -1;
                 }
-                else
-                {
-                    AERON_SET_ERR(ETIMEDOUT, "%s", "time out waiting for client conductor thread to process message");
-                }
-                return -1;
+
+                AERON_SET_RELEASE(queued->status, AERON_CLIENT_HANDLER_STATUS_AWAITING);
             }
+        }
+        else if (AERON_CLIENT_HANDLER_STATUS_CONDUCTOR_PROCESSING != status)
+        {
+            break;
         }
 
         sched_yield();
-        AERON_GET_ACQUIRE(status, queued->status);
     }
 
     aeron_free(queued);

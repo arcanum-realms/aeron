@@ -2498,6 +2498,7 @@ TEST_F(ClientConductorTest, shouldNotLeaveQueuedHandlerCommandBehindWhenDriverDi
     m_conductor.error_handler_clientd = &errorcode;
     m_conductor.error_handler = save_last_errorcode;
     m_conductor.invoker_mode = false;
+    m_conductor.driver_timeout_ns = 30 * 1000 * 1000 * 1000ULL; // real time: a stall must not time the caller out
 
     // do_work reads one command per call: this one is read in the pass which finds the driver dead, the handler is not.
     aeron_async_add_publication_t *async = nullptr;
@@ -2558,6 +2559,7 @@ TEST_F(ClientConductorTest, shouldFailQueuedHandlerCommandOnCloseRegression)
 {
     int called = 0;
     m_conductor.invoker_mode = false;
+    m_conductor.driver_timeout_ns = 30 * 1000 * 1000 * 1000ULL; // real time: a stall must not time the caller out
     auto registration = std::async(std::launch::async, [&]()
     {
         aeron_client_handler_cmd_t cmd = {};
@@ -2576,4 +2578,64 @@ TEST_F(ClientConductorTest, shouldFailQueuedHandlerCommandOnCloseRegression)
     m_conductor_isClosed = true;
     EXPECT_EQ(std::make_pair(-1, EPERM), registration.get());
     EXPECT_EQ(0, called);
+}
+
+TEST_F(ClientConductorTest, shouldNotWaitForRoomInTheQueueOfAClosedConductorRegression)
+{
+    int called = 0;
+    m_conductor.invoker_mode = false;
+    aeron_client_handler_cmd_t cmd = {};
+    cmd.type = AERON_CLIENT_HANDLER_ADD_CLOSE_HANDLER;
+    cmd.handler.on_close_handler = [](void *clientd) { ++*static_cast<int *>(clientd); };
+    cmd.clientd = &called;
+
+    // Fill the queue with abandoned commands: one pointer record each.
+    const size_t record = AERON_ALIGN(sizeof(uintptr_t) + AERON_RB_RECORD_HEADER_LENGTH, AERON_RB_ALIGNMENT);
+    const size_t capacity = m_conductor.command_rb->capacity;
+    m_conductor.driver_timeout_ns = 0;
+    for (size_t i = 0; i < capacity / record; i++)
+    {
+        ASSERT_EQ(-1, aeron_client_conductor_async_handler(&m_conductor, &cmd));
+    }
+    ASSERT_EQ(static_cast<int64_t>(capacity), aeron_mpsc_rb_size(m_conductor.command_rb));
+
+    m_conductor.driver_timeout_ns = 30 * 1000 * 1000 * 1000ULL;
+    AERON_SET_RELEASE(m_conductor.is_closed, true);
+    EXPECT_EQ(-1, aeron_client_conductor_async_handler(&m_conductor, &cmd));
+    EXPECT_EQ(EPERM, aeron_errcode());
+
+    aeron_client_conductor_on_close(&m_conductor);
+    m_conductor_isClosed = true;
+    EXPECT_EQ(0, called);
+}
+
+TEST_F(ClientConductorTest, shouldDrainCommandsBehindAPaddingRecordOnCloseRegression)
+{
+    m_conductor.invoker_mode = false;
+    int completed = 0;
+    auto remove = [&]()
+    {
+        ASSERT_EQ(0, aeron_client_conductor_async_remove_resource(
+            1, AERON_CLIENT_MANAGED_RESOURCE_TYPE_SUBSCRIPTION, &m_conductor,
+            [](void *clientd) { ++*static_cast<int *>(clientd); }, &completed));
+    };
+    const size_t record = AERON_ALIGN(
+        sizeof(aeron_client_remove_resource_cmd_t) + AERON_RB_RECORD_HEADER_LENGTH, AERON_RB_ALIGNMENT);
+    const size_t capacity = m_conductor.command_rb->capacity;
+    ASSERT_NE(0u, capacity % record);
+    const int before = static_cast<int>(capacity / record);
+    for (int i = 0; i < before; i++)
+    {
+        remove();
+        doWork();
+    }
+    ASSERT_EQ(before, completed);
+    for (int i = 0; i < 3; i++)
+    {
+        remove();   // a padding record first, then three commands
+    }
+
+    aeron_client_conductor_on_close(&m_conductor);
+    m_conductor_isClosed = true;
+    EXPECT_EQ(before + 3, completed);
 }
